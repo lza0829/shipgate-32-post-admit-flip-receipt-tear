@@ -32,7 +32,7 @@ from fastapi import HTTPException  # noqa: E402
 from app.db import connect, db, init_db  # noqa: E402
 from app.routers import dashboard, promote, reconcile, releases, audit  # noqa: E402
 from app.seed import seed_if_empty  # noqa: E402
-from app.services.common import now_str  # noqa: E402
+from app.services.common import advance_bucket, now_str  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -146,6 +146,8 @@ def fixture_red_after_admit_then_promote():
     check("审计含入闸后翻红记录", any("入闸后翻红" in a for a, _ in kinds))
     check("审计翻红记录带快照与时间", any("事后翻红冻结" in n and "快照=绿" in n for _, n in kinds))
     check("审计含晋升拒绝记录", any("晋升拒绝" in a for a, _ in kinds))
+    check("审计晋升拒绝带拒因码", any(
+        a.get("拒因码") == "FROZEN_AFTER_ADMIT" for a in au if a["关联编号"] == rid))
 
 
 def fixture_green_promote():
@@ -338,6 +340,127 @@ def fixture_pre_admit_separate_gate():
     check("绿单入闸成功且快照=绿", get_raw(rid)["pipeline_snapshot_at_admit"] == "绿")
 
 
+def fixture_red_receipt_after_admit():
+    """夹具9：翻红后回执仍绿。翻红写口返回的行必须自洽——冻结钉已立、拒因码可读，
+    且不得出现「灯红/钉立却回执成功」的撕裂。"""
+    print("\n[夹具9] 翻红后回执仍绿（翻红旁读与冻结钉同刷）")
+    rid = make_admitted_green()
+    resp = releases.set_pipeline(rid, releases.PipelineIn(流水线="红"))
+    check("翻红回执带冻结钉=已立", resp["冻结钉"] == "已立")
+    check("翻红回执带拒因码", resp["拒因码"] == "FROZEN_AFTER_ADMIT")
+    check("翻红回执可晋升=False", resp["可晋升"] is False)
+    detail = releases.one_release(rid)
+    pin = detail["冻结钉旁读"]
+    check("详情冻结钉旁读 blocked=True", pin["blocked"] is True)
+    check("详情冻结钉与拒因码对读", pin["reason_code"] == detail["拒因码"])
+    check("详情快照旁读保留入闸绿", detail["入闸流水线快照"] == "绿")
+    check("详情推进成功=False（翻红下不得维持成功）", detail["推进成功"] is False)
+    # 翻绿后回执：钉粘性，仍不得可晋升
+    resp2 = releases.set_pipeline(rid, releases.PipelineIn(流水线="绿"))
+    check("翻绿回执冻结钉仍=已立", resp2["冻结钉"] == "已立")
+    check("翻绿回执可晋升仍=False", resp2["可晋升"] is False)
+
+
+def fixture_pin_not_set_gap():
+    """夹具10：冻结钉未立。翻红已现而钉未立（旧库脏行）时，晋升写口须先收口缺口、
+    再按钉拒绝，且对账露出缺口、推进桶不得计入翻红后推进。"""
+    print("\n[夹具10] 冻结钉未立（缺口须拦、须露出、推进桶不得暗加）")
+    # 造旧库脏行：入闸后灯红 + 有翻红时间，但 frozen=0。
+    # 走 UPDATE 会被库级触发器自动补钉（这正是防线）；旧库脏行来自历史 INSERT，
+    # 这里用 INSERT 复刻「历史数据没有钉」的真实缺口。
+    close_inflight(1)
+    now = now_str()
+    with db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO releases(serial, app_id, target_version, artifact_digest, status,
+              pipeline_status, pipeline_snapshot_at_admit, frozen, red_after_admit_at,
+              current_env_id, canary_ratio, note, created_at, admitted_at)
+            VALUES (?, 1, 'gap10', 'sha256:gap10', '已入闸', '红', '绿', 0, ?, 1, 10,
+                    'legacy dirty', ?, ?)
+            """,
+            (f"发20260101{int(now[-2:]):04d}", now, now, now),
+        )
+        rid = cur.lastrowid
+        # INSERT 不触发 UPDATE 触发器，钉保持未立——这是真实缺口
+        raw_gap = conn.execute(
+            "SELECT frozen, pipeline_status FROM releases WHERE id=?", (rid,)
+        ).fetchone()
+    check("构造出钉未立脏行", raw_gap["frozen"] == 0 and raw_gap["pipeline_status"] == "红")
+    win = releases.one_release(rid)
+    check("读侧露出冻结钉=缺口", win["冻结钉"] == "缺口")
+    check("缺口拒因码可读", win["拒因码"] == "PIN_GAP_UNPINNED_RED")
+    check("缺口可晋升=False", win["可晋升"] is False)
+
+    rc_before = reconcile.reconcile()
+    gap_ids = [g["编号"] for g in rc_before["冻结钉缺口清单"]]
+    check("对账缺口清单列出该单", rid in gap_ids)
+    check("缺口未清时推进桶无缺口=False", rc_before["无缺口"] is False)
+
+    e = expect_http("缺口下晋升被拒", lambda: promote.promote(
+        rid, promote.PromoteIn(目标环境="预")))
+    check("拒因点明缺口", e is not None and ("缺口" in e.detail or "钉" in e.detail))
+    raw = get_raw(rid)
+    check("缺口收口后钉已立", raw["frozen"] == 1)
+    check("缺口收口后仍停在测环境", releases.one_release(rid)["当前环境"] == "测")
+    with db() as conn:
+        ev = conn.execute(
+            "SELECT * FROM promote_events WHERE release_id=? ORDER BY id DESC LIMIT 1", (rid,)
+        ).fetchone()
+    check("拒绝事件带缺口拒因码", ev["decision"] == "拒绝" and ev["reason_code"] == "PIN_GAP_UNPINNED_RED")
+    rc_after = reconcile.reconcile()
+    check("收口后对账缺口清单不再含该单",
+          rid not in [g["编号"] for g in rc_after["冻结钉缺口清单"]])
+    check("收口后该单进冻结清单", rid in [f["编号"] for f in rc_after["冻结清单"]])
+
+
+def fixture_snapshot_event_twist():
+    """夹具11：快照与晋升事件拧花。先合法放行、后翻红，事件旁读必须承认
+    「历史放行合法、翻红后不得再推进」，推进差额按事件序对齐而非按秒级时间误判。"""
+    print("\n[夹具11] 快照与事件拧花（事件旁读与推进差额对齐）")
+    rid = make_admitted_green()
+    promote.promote(rid, promote.PromoteIn(目标环境="预"))  # 合法放行一次
+    releases.set_pipeline(rid, releases.PipelineIn(流水线="红"))
+    detail = releases.one_release(rid)
+    allowed = [e for e in detail["晋升事件"] if e["裁决"] == "放行"]
+    check("历史放行事件保留", len(allowed) == 1)
+    check("翻红后推进成功=False", detail["推进成功"] is False)
+    check("翻红后推进差额=历史放行数", detail["推进差额"] == len(allowed))
+    check("快照旁读仍为入闸绿", detail["入闸流水线快照"] == "绿")
+    check("事件旁读拒因码与钉一致", detail["拒因码"] == detail["冻结钉旁读"]["reason_code"])
+    # 继续推进被拒，事件数只增拒绝
+    expect_http("翻红后继续推进被拒", lambda: promote.promote(
+        rid, promote.PromoteIn(目标环境="产")))
+    ta = reconcile.reconcile()
+    check("对账推进桶无暗加", ta["推进桶"]["翻红后放行数"] == 0)
+    check("对账无缺口", ta["无缺口"] is True)
+
+
+def fixture_advance_bucket_dark_add():
+    """夹具12：推进桶暗加。冻结钉成立后任何放行事件都必须被库级触发器拦下；
+    若能插入，则审计旁读必须揭穿为「翻红后放行」并计入暗加。"""
+    print("\n[夹具12] 推进桶暗加（库级触发器收口 + 审计揭穿）")
+    rid = make_admitted_green()
+    releases.set_pipeline(rid, releases.PipelineIn(流水线="红"))
+    with db() as conn:
+        env_pre = conn.execute("SELECT id FROM environments WHERE code='预'").fetchone()["id"]
+        try:
+            conn.execute(
+                "INSERT INTO promote_events(release_id, from_env_id, to_env_id, decision, created_at, note) "
+                "VALUES (?, ?, ?, '放行', ?, '暗加')",
+                (rid, env_pre, env_pre, now_str()),
+            )
+            inserted = True
+        except sqlite3.IntegrityError:
+            inserted = False
+    check("冻结后插放行被触发器拦", inserted is False)
+    # 说明：触发器拦不住的路径（例如先插、后翻红）应由事件序判为「翻红后」，这里核验判定一致
+    side = audit.audit_sidecar()
+    check("审计旁读无暗加", side["推进桶"]["暗加"] == 0)
+    check("审计旁读无缺口", side["无缺口"] is True)
+    check("审计旁读推进桶释义可读", "FROZEN_AFTER_ADMIT" in side["拒因码释义"])
+
+
 def fixture_legacy_migration():
     print("\n[夹具8] 旧库增量迁移（缺列老库平滑补齐）")
     old_fd, old_path = tempfile.mkstemp(prefix="sg_legacy_", suffix=".db")
@@ -385,6 +508,57 @@ def fixture_legacy_migration():
         os.remove(old_path)
 
 
+def fixture_legacy_watermark_backfill():
+    """夹具13：旧库已冻结但缺事件水位。迁移须按翻红时间回填水位，
+    历史合法放行不算暗加，翻红后的放行才算。"""
+    print("\n[夹具13] 旧库冻结行水位回填（历史放行不误判为暗加）")
+    fd, path = tempfile.mkstemp(prefix="sg_watermark_", suffix=".db")
+    os.close(fd); os.remove(path)
+    c = sqlite3.connect(path)
+    c.executescript(
+        """
+        CREATE TABLE apps(id INTEGER PRIMARY KEY, name TEXT UNIQUE, owner TEXT DEFAULT '',
+          status TEXT DEFAULT '启用');
+        CREATE TABLE environments(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, sort_order INT);
+        CREATE TABLE releases(id INTEGER PRIMARY KEY, serial TEXT UNIQUE, app_id INT, target_version TEXT,
+          artifact_digest TEXT DEFAULT '', status TEXT DEFAULT '待入闸', pipeline_status TEXT DEFAULT '未回执',
+          current_env_id INT, canary_ratio INT DEFAULT 10, note TEXT DEFAULT '', created_at TEXT,
+          admitted_at TEXT, released_at TEXT, rolled_back_at TEXT,
+          frozen INT DEFAULT 1, red_after_admit_at TEXT);
+        CREATE TABLE promote_events(id INTEGER PRIMARY KEY, release_id INT, from_env_id INT,
+          to_env_id INT, decision TEXT, created_at TEXT, note TEXT DEFAULT '');
+        INSERT INTO environments VALUES (1,'测','测试',1),(2,'预','预发',2),(3,'产','生产',3);
+        INSERT INTO apps(name) VALUES ('老应用');
+        INSERT INTO releases VALUES (1,'发202601010001',1,'1.0.0','','已放行','红',2,10,'',
+          '2026-01-01 00:00:00','2026-01-01 00:00:00','2026-01-01 00:05:00',NULL,1,'2026-01-01 00:10:00');
+        INSERT INTO promote_events VALUES (1,1,1,2,'放行','2026-01-01 00:05:00','');
+        INSERT INTO promote_events VALUES (2,1,2,3,'放行','2026-01-01 00:10:01','');
+        """
+    )
+    c.commit(); c.close()
+    from app import config as app_config
+    from app import db as db_module
+    original = app_config.DB_PATH
+    app_config.DB_PATH = type(app_config.DB_PATH)(path)
+    db_module.DB_PATH = app_config.DB_PATH
+    db_module._WAL_INITIALIZED.discard(str(app_config.DB_PATH))
+    try:
+        init_db()
+        with db() as conn:
+            w = conn.execute(
+                "SELECT frozen_after_event_id FROM releases WHERE id=1"
+            ).fetchone()[0]
+            bucket = advance_bucket(conn)
+        check("水位按翻红时间回填到合法事件", w == 1)
+        check("历史合法放行不计暗加", bucket["放行晋升数"] == 2 and bucket["翻红后放行数"] == 1)
+        check("翻红后放行计入暗加", bucket["暗加"] == 1 and bucket["无缺口"] is False)
+    finally:
+        app_config.DB_PATH = original
+        db_module.DB_PATH = original
+        db_module._WAL_INITIALIZED.discard(str(app_config.DB_PATH))
+        os.remove(path)
+
+
 def main():
     seed_if_empty()
     fixture_red_after_admit_then_promote()
@@ -394,7 +568,12 @@ def main():
     fixture_replayable_readside()
     fixture_sticky_freeze()
     fixture_pre_admit_separate_gate()
+    fixture_red_receipt_after_admit()
+    fixture_pin_not_set_gap()
+    fixture_snapshot_event_twist()
+    fixture_advance_bucket_dark_add()
     fixture_legacy_migration()
+    fixture_legacy_watermark_backfill()
     print(f"\n结果：通过 {PASS}，失败 {FAIL}")
     if FAIL:
         raise SystemExit(1)

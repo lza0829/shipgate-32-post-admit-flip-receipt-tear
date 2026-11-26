@@ -1,7 +1,12 @@
 from __future__ import annotations
 from fastapi import APIRouter
 from app.db import db, rows_to_list
-from app.services import flip_surface_ledger
+from app.services.common import (
+    REJECT_CODE_LABELS,
+    RELEASE_SELECT,
+    advance_bucket,
+    annotate_release,
+)
 
 router = APIRouter(tags=["对账"])
 
@@ -44,30 +49,59 @@ def reconcile():
         rejected_count = conn.execute(
             "SELECT COUNT(*) AS c FROM promote_events WHERE decision='拒绝'"
         ).fetchone()["c"]
-        frozen_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM releases WHERE frozen=1"
-        ).fetchone()["c"]
-        frozen_list = rows_to_list(
-            conn.execute(
-                """
-                SELECT r.id AS 编号, r.serial AS 发版单号, a.name AS 应用,
-                       r.status AS 状态, r.pipeline_status AS 流水线,
-                       r.pipeline_snapshot_at_admit AS 入闸流水线快照,
-                       r.red_after_admit_at AS 入闸后翻红时间,
-                       e.code AS 当前环境
-                FROM releases r
-                JOIN apps a ON a.id = r.app_id
-                LEFT JOIN environments e ON e.id = r.current_env_id
-                WHERE r.frozen=1
-                ORDER BY r.red_after_admit_at, r.id
-                """
-            ).fetchall()
-        )
+        bucket = advance_bucket(conn)
+
+        # 冻结清单：钉成立的在途/已落地单，附冻结钉旁读与拒因码，供“冻结钉∪拒因码”同屏对读
+        frozen_list = []
+        for row in conn.execute(
+            RELEASE_SELECT + " WHERE r.frozen=1 ORDER BY r.red_after_admit_at, r.id"
+        ).fetchall():
+            a = annotate_release(row)
+            frozen_list.append(
+                {
+                    "编号": a["编号"],
+                    "发版单号": a["发版单号"],
+                    "应用": a["应用"],
+                    "状态": a["状态"],
+                    "流水线": a["流水线"],
+                    "入闸流水线快照": a["入闸流水线快照"],
+                    "入闸后翻红时间": a["入闸后翻红时间"],
+                    "冻结时间": a["冻结时间"],
+                    "冻结原因": a["冻结原因"],
+                    "冻结钉": a["冻结钉"],
+                    "拒因码": a["拒因码"],
+                }
+            )
+
+        # 钉缺口清单：翻红已现而钉未立，缺口未清即算翻红后推进风险
+        gap_list = []
+        for row in conn.execute(
+            RELEASE_SELECT
+            + " WHERE r.status IN ('已入闸','晋升中','已放行','回滚中') AND r.frozen=0"
+            " AND (r.pipeline_status='红' OR r.red_after_admit_at IS NOT NULL"
+            " OR r.pipeline_snapshot_at_admit='红')"
+        ).fetchall():
+            a = annotate_release(row)
+            gap_list.append(
+                {
+                    "编号": a["编号"],
+                    "发版单号": a["发版单号"],
+                    "应用": a["应用"],
+                    "状态": a["状态"],
+                    "流水线": a["流水线"],
+                    "入闸流水线快照": a["入闸流水线快照"],
+                    "冻结钉": a["冻结钉"],
+                    "冻结钉落点": a["冻结钉落点"],
+                    "拒因码": a["拒因码"],
+                }
+            )
+
         rejection_list = rows_to_list(
             conn.execute(
                 """
                 SELECT p.id AS 编号, r.serial AS 发版单号, e.code AS 目标环境,
-                       p.created_at AS 时间, p.note AS 拒因
+                       p.created_at AS 时间, p.note AS 拒因,
+                       p.reason_code AS 拒因码
                 FROM promote_events p
                 JOIN releases r ON r.id = p.release_id
                 LEFT JOIN environments e ON e.id = p.to_env_id
@@ -76,19 +110,24 @@ def reconcile():
                 """
             ).fetchall()
         )
+        for r in rejection_list:
+            r["拒因码释义"] = REJECT_CODE_LABELS.get(r["拒因码"], "")
+
         return {
             "发版统计": release_stats,
             "晋升事件数": promote_count,
             "晋升拒绝数": rejected_count,
-            "冻结数": frozen_count,
+            "冻结数": len(frozen_list),
             "冻结清单": frozen_list,
+            "冻结钉缺口清单": gap_list,
+            "冻结钉缺口数": len(gap_list),
             "晋升拒绝清单": rejection_list,
+            "推进桶": bucket,
+            "推进差额": bucket["推进差额"],
+            # 翻红后推进成功必须可核；缺口未清时推进桶「不计」该成功（给 None），
+            # 但原始计数仍随「推进桶」露出，审计可重放，不做掩埋。
+            "翻红后推进成功数": bucket["翻红后放行数"],
+            "推进桶计入翻红后推进": bucket["翻红后放行数"] if bucket["无缺口"] else None,
+            "无缺口": bucket["无缺口"],
             "名册与实例": version_vs_instance,
         }
-
-def _surface_reconcile_flip32() -> dict:
-    return {"tag": "flip32", "ready": True}
-
-def _ledger_touch():
-    return "flip_surface_ledger"
-

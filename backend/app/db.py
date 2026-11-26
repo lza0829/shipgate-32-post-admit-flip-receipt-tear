@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS releases (
   pipeline_snapshot_at_admit TEXT,
   frozen INTEGER NOT NULL DEFAULT 0 CHECK(frozen IN (0, 1)),
   red_after_admit_at TEXT,
+  frozen_at TEXT,
+  frozen_reason TEXT NOT NULL DEFAULT '',
+  frozen_after_event_id INTEGER NOT NULL DEFAULT 0,
   current_env_id INTEGER,
   canary_ratio INTEGER NOT NULL DEFAULT 10,
   note TEXT NOT NULL DEFAULT '',
@@ -56,6 +59,7 @@ CREATE TABLE IF NOT EXISTS promote_events (
   decision TEXT NOT NULL CHECK(decision IN ('放行','拒绝')),
   created_at TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
+  reason_code TEXT NOT NULL DEFAULT '',
   FOREIGN KEY(release_id) REFERENCES releases(id),
   FOREIGN KEY(from_env_id) REFERENCES environments(id),
   FOREIGN KEY(to_env_id) REFERENCES environments(id)
@@ -116,8 +120,59 @@ MIGRATION_COLUMNS = {
         "pipeline_snapshot_at_admit": "TEXT",
         "frozen": "INTEGER NOT NULL DEFAULT 0",
         "red_after_admit_at": "TEXT",
-    }
+        "frozen_at": "TEXT",
+        "frozen_reason": "TEXT NOT NULL DEFAULT ''",
+        "frozen_after_event_id": "INTEGER NOT NULL DEFAULT 0",
+    },
+    "promote_events": {
+        "reason_code": "TEXT NOT NULL DEFAULT ''",
+    },
 }
+
+# 冻结钉/拒因码/推进桶同命运的库级兜底：
+# 写口之外（半截写、旧库脏行、手工 SQL）也不能让冻结钉与放行晋升同时成立。
+# 触发器必须在增量迁移补列之后创建。
+TRIGGERS = """
+-- 入闸后灯色翻红即自动立钉：不允许出现「灯红无钉」的半截状态。
+CREATE TRIGGER IF NOT EXISTS trg_pipeline_red_pins
+AFTER UPDATE OF pipeline_status ON releases
+WHEN NEW.pipeline_status='红'
+ AND NEW.frozen=0
+ AND NEW.status IN ('已入闸','晋升中','已放行','回滚中')
+BEGIN
+  UPDATE releases
+     SET frozen=1,
+         frozen_at=COALESCE(frozen_at, datetime('now','localtime')),
+         red_after_admit_at=COALESCE(red_after_admit_at, datetime('now','localtime')),
+         frozen_after_event_id=CASE WHEN frozen_after_event_id=0
+             THEN (SELECT COALESCE(MAX(id),0) FROM promote_events WHERE release_id=NEW.id)
+             ELSE frozen_after_event_id END,
+         frozen_reason=CASE WHEN frozen_reason='' THEN '入闸后翻红' ELSE frozen_reason END
+   WHERE id=NEW.id;
+END;
+
+-- 冻结钉粘性：钉一旦成立，任何写口都不得把 frozen 改回 0。
+CREATE TRIGGER IF NOT EXISTS trg_freeze_sticky
+BEFORE UPDATE OF frozen ON releases
+WHEN OLD.frozen=1 AND NEW.frozen=0
+BEGIN
+  SELECT RAISE(ABORT, '冻结钉粘性：不得解除冻结');
+END;
+
+-- 冻结钉成立（或灯色已红）时，禁止再插入“放行”晋升事件：
+-- 确保「冻结钉成立则晋升须拒」在库级成立，半截写口无法暗加推进桶。
+CREATE TRIGGER IF NOT EXISTS trg_no_promote_after_freeze
+BEFORE INSERT ON promote_events
+WHEN NEW.decision='放行'
+ AND EXISTS (
+   SELECT 1 FROM releases r
+    WHERE r.id=NEW.release_id
+      AND (r.frozen=1 OR r.pipeline_status='红')
+ )
+BEGIN
+  SELECT RAISE(ABORT, '冻结/翻红后禁止放行晋升');
+END;
+"""
 
 
 # WAL 是库级持久设置，无需每个连接都切换（切换本身会触发 checkpoint/fsync）。
@@ -181,6 +236,22 @@ def init_db() -> None:
             for column, decl in columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        # 触发器依赖迁移补出的列，必须在补列之后建
+        conn.executescript(TRIGGERS)
+        # 老库已冻结但缺事件水位的行：按翻红时间回填水位，
+        # 否则历史合法放行会被误判成「翻红后暗加」。
+        conn.execute(
+            """
+            UPDATE releases
+               SET frozen_after_event_id=(
+                   SELECT COALESCE(MAX(p.id), 0) FROM promote_events p
+                    WHERE p.release_id=releases.id
+                      AND (releases.red_after_admit_at IS NULL
+                           OR p.created_at < releases.red_after_admit_at)
+               )
+             WHERE frozen=1 AND frozen_after_event_id=0
+            """
+        )
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict | None:

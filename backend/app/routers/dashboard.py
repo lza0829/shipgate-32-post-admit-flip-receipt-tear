@@ -1,8 +1,11 @@
 from __future__ import annotations
 from fastapi import APIRouter
-from app.db import db, rows_to_list, row_to_dict
-from app.services.common import RELEASE_SELECT
-from app.services import flip_surface
+from app.db import db, rows_to_list
+from app.services.common import (
+    RELEASE_SELECT,
+    advance_bucket,
+    annotate_release,
+)
 
 router = APIRouter(tags=["总览"])
 
@@ -19,13 +22,15 @@ def overview():
         frozen_count = conn.execute(
             "SELECT COUNT(*) AS c FROM releases WHERE frozen=1"
         ).fetchone()["c"]
-        # 在途保留冻结单（不再因翻红从总览消失），冻结由行内冻结标露出
-        active = rows_to_list(
-            conn.execute(
+        # 在途保留冻结单（不再因翻红从总览消失），冻结由行内冻结钉露出
+        active = [
+            annotate_release(r)
+            for r in conn.execute(
                 RELEASE_SELECT
                 + " WHERE r.status IN ('已入闸','晋升中','已放行','回滚中') ORDER BY r.frozen DESC, r.id DESC"
             ).fetchall()
-        )
+        ]
+        gap_count = sum(1 for r in active if r["冻结钉"] == "缺口")
         versions = rows_to_list(
             conn.execute(
                 """
@@ -50,9 +55,14 @@ def overview():
                 """
             ).fetchall()
         )
-        return {"分布": counts, "冻结数": frozen_count, "在途": active, "环境版本": versions, "实例": health}
-
-# surface panel hook kept for overview consumers
-def _surface_overview_note():
-    return "flip_surface"
-
+        bucket = advance_bucket(conn)
+        return {
+            "分布": counts,
+            "冻结数": frozen_count,
+            "冻结钉缺口数": gap_count,
+            "在途": active,
+            "环境版本": versions,
+            "实例": health,
+            "推进桶": bucket,
+            "无缺口": bucket["无缺口"],
+        }

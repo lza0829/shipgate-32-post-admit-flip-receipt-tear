@@ -2,10 +2,14 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import connect, db, row_to_dict
+from app.routers import releases
 from app.services.common import (
+    REJECT_CODE_ADMIT_SNAPSHOT_RED,
+    REJECT_CODE_LABELS,
     active_release_window,
     audit,
     env_by_code,
+    freeze_pin,
     get_release,
     get_setting,
     now_str,
@@ -13,7 +17,6 @@ from app.services.common import (
     set_app_env_version,
     upsert_instance,
 )
-from app.services import flip_surface
 
 router = APIRouter(tags=["晋升"])
 
@@ -23,16 +26,27 @@ class PromoteIn(BaseModel):
     备注: str = ""
 
 
-def _record_rejection(conn, release_id: int, from_env_id, to_env_id: int, reason: str, note: str) -> None:
-    """拒绝也要留痕：promote_events 记一条“拒绝”，审计记晋升拒因。"""
+def _record_rejection(conn, release_id: int, from_env_id, to_env_id: int,
+                      reason: str, note: str, reason_code: str) -> None:
+    """拒绝也要留痕：promote_events 记一条“拒绝”（带拒因码），审计记晋升拒因。
+
+    拒因码与冻结钉同屏对读：钉成立 → FROZEN_AFTER_ADMIT；
+    翻红已现但钉未立 → PIN_GAP_*，把「缺口」本身也作为可核拒因。
+    """
     conn.execute(
         """
-        INSERT INTO promote_events(release_id, from_env_id, to_env_id, decision, created_at, note)
-        VALUES (?, ?, ?, '拒绝', ?, ?)
+        INSERT INTO promote_events(release_id, from_env_id, to_env_id, decision, created_at, note, reason_code)
+        VALUES (?, ?, ?, '拒绝', ?, ?, ?)
         """,
-        (release_id, from_env_id, to_env_id, now_str(), reason),
+        (release_id, from_env_id, to_env_id, now_str(), reason, reason_code),
     )
-    audit(conn, "晋升", release_id, "晋升拒绝", f"{reason}｜{note}")
+    audit(conn, "晋升", release_id, "晋升拒绝", f"{reason_code}｜{reason}｜{note}")
+
+
+def _pin_gap_reason(pin: dict) -> str:
+    if pin["reason_code"] == REJECT_CODE_ADMIT_SNAPSHOT_RED:
+        return "入闸流水线快照为红、冻结钉未立（钉缺口），禁止向更高环境晋升"
+    return "流水线翻红已现、冻结钉未立（钉缺口），禁止向更高环境晋升"
 
 
 @router.post("/发版单/{release_id}/晋升")
@@ -78,21 +92,40 @@ def promote(release_id: int, body: PromoteIn):
         if hard and not win:
             raise HTTPException(400, "目标环境放行窗已关，禁止晋升")
 
-        # —— 臂一：翻红即冻结。入闸后冻结（含事后翻红）整笔拒绝，不得向更高环境推进 ——
-        # 冻结标与当前灯色双保险：灯色翻红而冻结标因故未置时仍拦截。
-        if r["frozen"] or r["pipeline_status"] == "红":
-            reason = "流水线入闸后翻红已冻结，禁止向更高环境晋升"
+        # —— 臂一：翻红即冻结 / 冻结未立即钉缺口。任何拦截都不得推进 ——
+        # 以读侧同一套 freeze_pin 判定为准：钉成立、灯红、翻红已现而钉未立，
+        # 三种都拒绝，确保「翻红后推进成功」不会在没有缺口的情况下成立。
+        # 判定与补钉共用「读侧同一套」：缺口先收口成钉，再按钉拒绝，缺口不留白。
+        pin = freeze_pin(r)
+        gap_code = ""  # 缺口来源拒因码：收口成钉后仍以「缺口」为拒因，保留缺口证据
+        if pin["gap"] and not pin["frozen"]:
+            gap_code = pin["reason_code"]
+            releases.heal_missing_pin(conn, release_id, now_str())
+            r = conn.execute("SELECT * FROM releases WHERE id=?", (release_id,)).fetchone()
+            pin = freeze_pin(r)
+        if pin["blocked"]:
+            if gap_code:
+                reason = _pin_gap_reason({"reason_code": gap_code})
+                code = gap_code
+            elif pin["frozen"]:
+                reason = "流水线入闸后翻红已冻结，禁止向更高环境晋升"
+                code = pin["reason_code"] or "FROZEN_AFTER_ADMIT"
+            else:
+                reason = _pin_gap_reason(pin)
+                code = pin["reason_code"] or "FROZEN_AFTER_ADMIT"
             _record_rejection(
-                conn, release_id, r["current_env_id"], to_env["id"], reason, body.备注
+                conn, release_id, r["current_env_id"], to_env["id"], reason, body.备注, code
             )
             conn.commit()  # 拒因落库后再抛出，确保拒绝可追溯、不被回滚
-            reject_error = HTTPException(400, reason)
+            reject_error = HTTPException(
+                400, f"{reason}［{code}｜{REJECT_CODE_LABELS.get(code, code)}］"
+            )
         else:
             now = now_str()
             conn.execute(
                 """
-                INSERT INTO promote_events(release_id, from_env_id, to_env_id, decision, created_at, note)
-                VALUES (?, ?, ?, '放行', ?, ?)
+                INSERT INTO promote_events(release_id, from_env_id, to_env_id, decision, created_at, note, reason_code)
+                VALUES (?, ?, ?, '放行', ?, ?, '')
                 """,
                 (release_id, r["current_env_id"], to_env["id"], now, body.备注),
             )

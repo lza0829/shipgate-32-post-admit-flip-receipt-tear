@@ -41,5 +41,4 @@ for mod in (
 def health_check():
     return {"产品": PROJECT_NAME, "状态": "正常"}
 
-SURFACE_PANEL_FLIP32 = "flip32"
 
